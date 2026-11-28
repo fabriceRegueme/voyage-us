@@ -1,6 +1,7 @@
 "use client";
 // Place ce fichier dans app/page.jsx (App Router). Aucune dépendance : CSS inclus, données sauvegardées dans le navigateur.
 import { useEffect, useMemo, useRef, useState } from "react";
+import "leaflet/dist/leaflet.css"; // npm install leaflet
 
 const PAYERS = ["CB", "ESP", "CV"]; // Carte bancaire, Espèces, Chèques-Vacances
 const PAYER_LABEL = { CB: "Carte bancaire", ESP: "Espèces", CV: "Chèques-Vacances" };
@@ -12,11 +13,41 @@ const flight = (from, to) => ({ id: uid(), from, to, dep: "00:00", arr: "00:00",
 const day = () => ({ id: uid(), city: "", kms: 0, hotel: "", addr: "", hPrice: 0, hPayer: "CB", hPaid: false, acts: [] });
 
 const initial = {
-  title: "USA", year: 2027, start: "2027-01-30", budget: 0,
+  title: "USA", year: 2027, start: "2027-01-30", budget: 0, cur: "USD", rate: 1.1, rateDate: "",
   flights: [flight("Paris (CDG)", "Miami"), flight("Miami", "Paris (CDG)")],
   cars: [{ id: uid(), name: "", payer: "CB", price: 0, paid: false }],
   days: Array.from({ length: 10 }, day),
 };
+
+const CURS = ["USD", "CAD", "GBP", "CHF", "JPY", "AUD", "MXN", "NZD", "THB", "TRY", "ZAR"];
+const hav = (a, b) => { const r = Math.PI / 180, x = Math.sin(((b.lat - a.lat) * r) / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(((b.lng - a.lng) * r) / 2) ** 2; return 12742 * Math.asin(Math.sqrt(x)); };
+
+function TripMap({ stops }) {
+  const el = useRef(null), map = useRef(null), layer = useRef(null);
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      const mod = await import("leaflet"); const L = mod.default || mod;
+      if (off || !el.current) return;
+      if (!map.current) {
+        map.current = L.map(el.current, { scrollWheelZoom: false }).setView([30, 0], 2);
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap" }).addTo(map.current);
+        layer.current = L.layerGroup().addTo(map.current);
+      }
+      layer.current.clearLayers();
+      const pts = stops.map((s) => [s.lat, s.lng]);
+      if (pts.length > 1) L.polyline(pts, { color: "#1f6fb5", weight: 3, dashArray: "6 8" }).addTo(layer.current);
+      stops.forEach((s) => {
+        const tip = document.createElement("span"); tip.textContent = s.city;
+        L.marker([s.lat, s.lng], { icon: L.divIcon({ className: "pin", html: `<span>${s.a === s.b ? s.a : s.a + "-" + s.b}</span>`, iconSize: [36, 28], iconAnchor: [18, 14] }) }).bindTooltip(tip).addTo(layer.current);
+      });
+      if (pts.length) map.current.fitBounds(pts, { padding: [40, 40], maxZoom: 9 });
+    })();
+    return () => { off = true; };
+  }, [stops]);
+  useEffect(() => () => { map.current?.remove(); map.current = null; }, []);
+  return <div ref={el} className="map" role="img" aria-label="Carte de l'itinéraire" />;
+}
 
 export default function Page() {
   const [t, setT] = useState(initial);
@@ -29,6 +60,51 @@ export default function Page() {
   }, []);
   useEffect(() => { if (ready) try { localStorage.setItem("trip-manager", JSON.stringify(t)); } catch {} }, [t, ready]);
 
+  const [msg, setMsg] = useState("");
+  const toEur = (price, loc) => (loc ? num(price) / (t.rate || 1) : num(price));
+  const loc$ = (n) => new Intl.NumberFormat("fr-FR", { style: "currency", currency: t.cur, maximumFractionDigits: 0 }).format(n || 0);
+
+  const fetchRate = async (cur = t.cur) => {
+    try {
+      const r = await fetch(`https://api.frankfurter.dev/v1/latest?base=EUR&symbols=${cur}`);
+      const j = await r.json(); const rate = j.rates?.[cur]; if (!rate) throw 0;
+      setT((p) => (p.cur === cur ? { ...p, rate, rateDate: j.date } : p)); setMsg("");
+    } catch { setMsg("Taux indisponible : saisissez-le à la main."); }
+  };
+  useEffect(() => { if (ready) fetchRate(); }, [ready, t.cur]); // eslint-disable-line
+
+  const locate = async () => {
+    const cache = {}, miss = []; let n = 0;
+    for (const d of t.days) {
+      const city = d.city.trim();
+      if (!city || (d.geoFor === d.city && d.lat != null)) continue;
+      if (!(city in cache)) {
+        setMsg(`Recherche de « ${city} »…`);
+        if (n++) await new Promise((r) => setTimeout(r, 1100)); // limite Nominatim : 1 requête/s
+        try { const j = await (await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(city)}`)).json(); cache[city] = j[0] ? { lat: +j[0].lat, lng: +j[0].lon } : null; } catch { cache[city] = null; }
+        if (!cache[city]) miss.push(city);
+      }
+      const c = cache[city];
+      upd("days", d.id, c ? { ...c, geoFor: d.city } : { lat: null, geoFor: d.city });
+    }
+    setMsg(miss.length ? `Ville introuvable : ${[...new Set(miss)].join(", ")}. Précisez (ex. « Miami, USA »).` : "");
+  };
+  const estimateKm = () => setT((p) => { let prev = null; return { ...p, days: p.days.map((d) => {
+    const ok = d.lat != null && d.geoFor === d.city; let out = d;
+    if (ok && prev && !num(d.kms) && (prev.lat !== d.lat || prev.lng !== d.lng)) out = { ...d, kms: Math.round(hav(prev, d) * 1.2) };
+    if (ok) prev = d; return out; }) }; });
+
+  const stops = useMemo(() => {
+    const out = [];
+    t.days.forEach((d, i) => {
+      if (d.lat == null || d.geoFor !== d.city || !d.city.trim()) return;
+      const l = out[out.length - 1];
+      if (l && l.lat === d.lat && l.lng === d.lng && l.b === i) { l.b = i + 1; return; }
+      out.push({ lat: d.lat, lng: d.lng, city: d.city, a: i + 1, b: i + 1 });
+    });
+    return out;
+  }, [t.days]);
+
   const set = (k, v) => setT((p) => ({ ...p, [k]: v }));
   const upd = (key, id, patch) => setT((p) => ({ ...p, [key]: p[key].map((x) => (x.id === id ? { ...x, ...patch } : x)) }));
   const del = (key, id) => setT((p) => ({ ...p, [key]: p[key].filter((x) => x.id !== id) }));
@@ -39,10 +115,10 @@ export default function Page() {
 
   const S = useMemo(() => {
     const items = [
-      ...t.days.map((d) => ({ c: "Hôtels", p: num(d.hPrice), pay: d.hPayer, paid: d.hPaid })),
-      ...t.flights.map((f) => ({ c: "Vols", p: num(f.price), pay: f.payer, paid: f.paid })),
-      ...t.cars.map((c) => ({ c: "Voiture", p: num(c.price), pay: c.payer, paid: c.paid })),
-      ...t.days.flatMap((d) => d.acts.map((a) => ({ c: "Loisirs", p: num(a.price), pay: a.payer, paid: a.paid }))),
+      ...t.days.map((d) => ({ c: "Hôtels", p: toEur(d.hPrice, d.hLoc), pay: d.hPayer, paid: d.hPaid })),
+      ...t.flights.map((f) => ({ c: "Vols", p: toEur(f.price, f.loc), pay: f.payer, paid: f.paid })),
+      ...t.cars.map((c) => ({ c: "Voiture", p: toEur(c.price, c.loc), pay: c.payer, paid: c.paid })),
+      ...t.days.flatMap((d) => d.acts.map((a) => ({ c: "Loisirs", p: toEur(a.price, a.loc), pay: a.payer, paid: a.paid }))),
     ];
     const sum = (f) => items.filter(f).reduce((s, i) => s + i.p, 0);
     const total = sum(() => true), unpaid = sum((i) => !i.paid);
@@ -75,7 +151,12 @@ export default function Page() {
       {PAYERS.map((p) => <option key={p} value={p}>{p}</option>)}
     </select>
   );
-  const Price = ({ v, on }) => <input className="in price" type="number" min="0" step="0.01" value={v || ""} placeholder="0 €" onChange={(e) => on(e.target.value)} aria-label="Prix" />;
+  const Price = ({ v, on, loc, onLoc }) => (
+    <span className="pwrap">
+      <input className="in price" type="number" min="0" step="0.01" value={v || ""} placeholder="0" onChange={(e) => on(e.target.value)} aria-label="Prix" />
+      <button type="button" className={"cur" + (loc ? " on" : "")} onClick={() => onLoc(!loc)} title={`Basculer entre € et ${t.cur}`}>{loc ? t.cur : "€"}</button>
+    </span>
+  );
   const Paid = ({ v, on }) => <label className={"paid" + (v ? " ok" : "")}><input type="checkbox" checked={v} onChange={(e) => on(e.target.checked)} />{v ? "Payé" : "À payer"}</label>;
 
   return (
@@ -92,6 +173,13 @@ export default function Page() {
           <label>Budget<input className="in price" type="number" min="0" value={t.budget || ""} placeholder="0 €" onChange={(e) => set("budget", num(e.target.value))} /></label>
         </div>
       </header>
+
+      <div className="fx">
+        <label>Devise du séjour<select className="in sm" value={t.cur} onChange={(e) => set("cur", e.target.value)}>{CURS.map((c) => <option key={c}>{c}</option>)}</select></label>
+        <label>1 € =<input className="in price" type="number" min="0" step="0.0001" value={t.rate || ""} onChange={(e) => set("rate", num(e.target.value))} /></label>
+        <button className="add small" onClick={() => fetchRate()}>Actualiser le taux</button>
+        <p>{t.cur}{t.rateDate ? ` · taux du ${new Date(t.rateDate).toLocaleDateString("fr-FR")}` : ""}. Sur chaque prix, le bouton « € / {t.cur} » choisit la devise saisie ; les totaux sont convertis en euros.</p>
+      </div>
 
       <div className="grid">
         <div className="main">
@@ -110,7 +198,7 @@ export default function Page() {
                   <label>Atterrit<input className="in sm" type="time" value={f.arr} onChange={(e) => upd("flights", f.id, { arr: e.target.value })} /></label>
                   <label>N° de vol<input className="in sm" value={f.num} onChange={(e) => upd("flights", f.id, { num: e.target.value })} /></label>
                   <label>Bagage<input className="in sm" value={f.bag} onChange={(e) => upd("flights", f.id, { bag: e.target.value })} /></label>
-                  <label>Prix<Price v={f.price} on={(v) => upd("flights", f.id, { price: v })} /></label>
+                  <label>Prix<Price v={f.price} on={(v) => upd("flights", f.id, { price: v })} loc={f.loc} onLoc={(v) => upd("flights", f.id, { loc: v })} /></label>
                   <label>Payé avec<Payer v={f.payer} on={(v) => upd("flights", f.id, { payer: v })} /></label>
                   <Paid v={f.paid} on={(v) => upd("flights", f.id, { paid: v })} />
                   {t.flights.length > 1 && <button className="x" onClick={() => del("flights", f.id)} aria-label="Supprimer le vol">×</button>}
@@ -126,7 +214,7 @@ export default function Page() {
               <div className="card" key={c.id}>
                 <div className="row">
                   <label className="grow">Loueur / modèle<input className="in" value={c.name} onChange={(e) => upd("cars", c.id, { name: e.target.value })} /></label>
-                  <label>Prix<Price v={c.price} on={(v) => upd("cars", c.id, { price: v })} /></label>
+                  <label>Prix<Price v={c.price} on={(v) => upd("cars", c.id, { price: v })} loc={c.loc} onLoc={(v) => upd("cars", c.id, { loc: v })} /></label>
                   <label>Payé avec<Payer v={c.payer} on={(v) => upd("cars", c.id, { payer: v })} /></label>
                   <Paid v={c.paid} on={(v) => upd("cars", c.id, { paid: v })} />
                   <button className="x" onClick={() => del("cars", c.id)} aria-label="Supprimer la voiture">×</button>
@@ -134,6 +222,17 @@ export default function Page() {
               </div>
             ))}
             <button className="add" onClick={() => setT((p) => ({ ...p, cars: [...p.cars, { id: uid(), name: "", payer: "CB", price: 0, paid: false }] }))}>Ajouter une location</button>
+          </section>
+
+          <section>
+            <h2>Carte</h2>
+            <div className="row mapbtn">
+              <button className="add small" onClick={locate}>Localiser les villes</button>
+              <button className="add small" onClick={estimateKm}>Estimer les km manquants</button>
+            </div>
+            {msg && <p className="hint2">{msg}</p>}
+            <p className="hint2">{stops.length ? "Km estimés à vol d'oiseau +20 %, à ajuster." : "Renseignez les villes puis cliquez sur « Localiser les villes »."}</p>
+            <TripMap stops={stops} />
           </section>
 
           <section>
@@ -149,14 +248,14 @@ export default function Page() {
                 <div className="row">
                   <label className="grow">Hôtel<input className="in" value={d.hotel} onChange={(e) => upd("days", d.id, { hotel: e.target.value })} /></label>
                   <label className="grow">Adresse<input className="in" value={d.addr} onChange={(e) => upd("days", d.id, { addr: e.target.value })} /></label>
-                  <label>Prix<Price v={d.hPrice} on={(v) => upd("days", d.id, { hPrice: v })} /></label>
+                  <label>Prix<Price v={d.hPrice} on={(v) => upd("days", d.id, { hPrice: v })} loc={d.hLoc} onLoc={(v) => upd("days", d.id, { hLoc: v })} /></label>
                   <label>Payé avec<Payer v={d.hPayer} on={(v) => upd("days", d.id, { hPayer: v })} /></label>
                   <Paid v={d.hPaid} on={(v) => upd("days", d.id, { hPaid: v })} />
                 </div>
                 {d.acts.map((a) => (
                   <div className="row act" key={a.id}>
                     <input className="in grow" placeholder="À faire : visite, restaurant…" value={a.t} onChange={(e) => updAct(d.id, a.id, { t: e.target.value })} />
-                    <Price v={a.price} on={(v) => updAct(d.id, a.id, { price: v })} />
+                    <Price v={a.price} on={(v) => updAct(d.id, a.id, { price: v })} loc={a.loc} onLoc={(v) => updAct(d.id, a.id, { loc: v })} />
                     <Payer v={a.payer} on={(v) => updAct(d.id, a.id, { payer: v })} />
                     <Paid v={a.paid} on={(v) => updAct(d.id, a.id, { paid: v })} />
                     <button className="x" onClick={() => setT((p) => ({ ...p, days: p.days.map((x) => x.id === d.id ? { ...x, acts: x.acts.filter((y) => y.id !== a.id) } : x) }))} aria-label="Supprimer l'activité">×</button>
@@ -173,6 +272,7 @@ export default function Page() {
           <div className="sum">
             <p className="lbl">Total du voyage</p>
             <p className="big">{eur(S.total)}</p>
+            <p className="hint">≈ {loc$(S.total * t.rate)} · reste {loc$(S.unpaid * t.rate)} à payer</p>
             {t.budget > 0 && (
               <>
                 <div className="bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}><i className={over ? "over" : ""} style={{ width: pct + "%" }} /></div>
@@ -259,6 +359,16 @@ dt{color:#c9dcee}dd{margin:0;font-weight:700}
 .tools{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:18px}
 .tools button{border:0;border-radius:6px;padding:9px;font:inherit;font-weight:600;background:#fff;color:var(--ink);cursor:pointer}
 .tools .ghost{background:none;color:#ffb3a8;border:1px solid #ffffff33}
+.pwrap{display:flex}
+.pwrap .in.price{width:80px;border-radius:6px 0 0 6px;border-right:0}
+.cur{border:1px solid var(--line);background:var(--mist);color:var(--ink);border-radius:0 6px 6px 0;padding:0 8px;font:600 .8rem inherit;font-family:inherit;cursor:pointer;min-width:42px}
+.cur.on{background:var(--blue);color:#fff;border-color:var(--blue)}
+.fx{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-bottom:22px}
+.fx p{margin:0;flex:1 1 260px;font-size:.82rem;color:#5a7089}
+.hint2{font-size:.85rem;color:#5a7089;margin:8px 0}
+.map{height:400px;border:1px solid var(--line);border-radius:8px;z-index:0}
+.pin{background:none;border:0}
+.pin span{display:grid;place-items:center;width:100%;height:100%;border-radius:14px;background:var(--blue);color:#fff;font:700 .75rem system-ui;border:2px solid #fff;box-shadow:0 1px 4px #0005}
 @media(max-width:900px){.grid{grid-template-columns:1fr}.side{position:static;order:-1}}
-@media print{.add,.x,.tools{display:none}body{background:#fff}.grid{grid-template-columns:1fr 240px}.side{position:static}}
+@media print{.add,.x,.tools,.fx button,.mapbtn{display:none}body{background:#fff}.grid{grid-template-columns:1fr 240px}.side{position:static}}
 `;
