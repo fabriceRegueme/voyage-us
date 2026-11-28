@@ -55,14 +55,14 @@ export default function Page() {
   const fileRef = useRef(null);
 
   useEffect(() => {
-    try { const s = localStorage.getItem("trip-manager"); if (s) setT(JSON.parse(s)); } catch {}
+    try { const s = localStorage.getItem("trip-manager"); if (s) setT({ ...initial, ...JSON.parse(s) }); } catch {}
     setReady(true);
   }, []);
   useEffect(() => { if (ready) try { localStorage.setItem("trip-manager", JSON.stringify(t)); } catch {} }, [t, ready]);
 
   const [msg, setMsg] = useState("");
   const toEur = (price, loc) => (loc ? num(price) / (t.rate || 1) : num(price));
-  const loc$ = (n) => new Intl.NumberFormat("fr-FR", { style: "currency", currency: t.cur, maximumFractionDigits: 0 }).format(n || 0);
+  const loc$ = (n) => new Intl.NumberFormat("fr-FR", { style: "currency", currency: t.cur || "USD", maximumFractionDigits: 0 }).format(n || 0);
 
   const fetchRate = async (cur = t.cur) => {
     try {
@@ -105,6 +105,15 @@ export default function Page() {
     return out;
   }, [t.days]);
 
+  const setDays = (v) => {
+    const len = t.days.length, n = Math.max(1, Math.min(60, parseInt(v) || len));
+    if (n === len) return;
+    if (n < len) {
+      const lost = t.days.slice(n).filter((d) => d.city || d.hotel || num(d.hPrice) || d.acts.length);
+      if (lost.length && !confirm(`Supprimer ${len - n} jour(s), dont ${lost.length} déjà rempli(s) ?`)) return;
+    }
+    setT((p) => ({ ...p, days: n < p.days.length ? p.days.slice(0, n) : [...p.days, ...Array.from({ length: n - p.days.length }, day)] }));
+  };
   const set = (k, v) => setT((p) => ({ ...p, [k]: v }));
   const upd = (key, id, patch) => setT((p) => ({ ...p, [key]: p[key].map((x) => (x.id === id ? { ...x, ...patch } : x)) }));
   const del = (key, id) => setT((p) => ({ ...p, [key]: p[key].filter((x) => x.id !== id) }));
@@ -138,7 +147,7 @@ export default function Page() {
   };
   const importJson = (e) => {
     const f = e.target.files?.[0]; if (!f) return;
-    f.text().then((x) => { try { setT(JSON.parse(x)); } catch { alert("Fichier invalide : choisissez un export JSON de cette page."); } });
+    f.text().then((x) => { try { setT({ ...initial, ...JSON.parse(x) }); } catch { alert("Fichier invalide : choisissez un export JSON de cette page."); } });
     e.target.value = "";
   };
   const reset = () => { if (confirm("Effacer tout le voyage et repartir d'un modèle vide ?")) setT({ ...initial, flights: [flight("", ""), flight("", "")], days: Array.from({ length: 7 }, day) }); };
@@ -166,9 +175,10 @@ export default function Page() {
       <header className="top">
         <div>
           <input className="title" value={t.title} onChange={(e) => set("title", e.target.value)} aria-label="Destination" />
-          <p className="sub">{t.days.length} jours · {S.nights} nuits réservées · {S.kms} km</p>
+          <p className="sub">{t.days.length} jours, du {fmtDate(dateOf(0))} au {fmtDate(dateOf(t.days.length - 1))} · {S.nights} nuits réservées · {S.kms} km</p>
         </div>
         <div className="fields">
+          <label>Jours<input key={t.days.length} className="in sm" type="number" min="1" max="60" defaultValue={t.days.length} onBlur={(e) => { setDays(e.target.value); e.target.value = t.days.length; }} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} /></label>
           <label>Départ<input className="in" type="date" value={t.start} onChange={(e) => setT((p) => ({ ...p, start: e.target.value, year: Number(e.target.value.slice(0, 4)) || p.year }))} /></label>
           <label>Budget<input className="in price" type="number" min="0" value={t.budget || ""} placeholder="0 €" onChange={(e) => set("budget", num(e.target.value))} /></label>
         </div>
@@ -236,11 +246,11 @@ export default function Page() {
           </section>
 
           <section>
-            <h2>Itinéraire jour par jour</h2>
+            <h2>Itinéraire jour par jour ({t.days.length} jours)</h2>
             {t.days.map((d, i) => (
               <article className="card dayc" key={d.id}>
                 <header className="dayh">
-                  <strong>{fmtDate(dateOf(i))}</strong>
+                  <strong>Jour {i + 1} · {fmtDate(dateOf(i))}</strong>
                   <input className="in city" placeholder="Ville" value={d.city} onChange={(e) => upd("days", d.id, { city: e.target.value })} />
                   <label className="km"><input className="in sm" type="number" min="0" value={d.kms || ""} placeholder="0" onChange={(e) => upd("days", d.id, { kms: e.target.value })} aria-label="Kilomètres" />km</label>
                   <button className="x" onClick={() => del("days", d.id)} aria-label="Supprimer le jour">×</button>
@@ -330,7 +340,7 @@ h2{font-size:1.15rem;margin:30px 0 12px;padding-left:10px;border-left:4px solid 
 .tag{background:var(--sky);color:var(--blue);border-radius:4px;padding:3px 9px;font-size:.8rem;font-weight:600;white-space:nowrap}
 .dayc{border-left:4px solid var(--blue)}
 .dayh{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
-.dayh strong{text-transform:capitalize;min-width:150px}
+.dayh strong{min-width:200px}.dayh strong::first-letter{text-transform:uppercase}
 .city{flex:1 1 160px;font-weight:600}
 .km{flex-direction:row;align-items:center;gap:6px}
 .km .in{width:80px}
